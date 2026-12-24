@@ -46,3 +46,102 @@ test("flush handles unterminated frames and does not leak state to another respo
   const fresh = frame([choice({ content: "go-plus" })]);
   assert.equal(run(fresh), fresh);
 });
+
+test("filters the exact usage_evidence corruption sequence", () => {
+  const content = `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: "Hello." } }] })}\n\n`;
+  const finish = `data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })}\n\n`;
+  const usage = `data: ${JSON.stringify({
+    choices: [],
+    usage: {
+      prompt_tokens: 359,
+      completion_tokens: 38,
+      total_tokens: 397,
+      usage_evidence: {
+        input: { source: "" },
+        output: { source: "" },
+        cacheRead: { source: "" },
+        cacheCreation: { source: "" },
+      },
+    },
+  })}\n\n`;
+  const late = `data: ${JSON.stringify({
+    choices: [{ index: 0, delta: { content: "reportedreportedreportedunknown" } }],
+  })}\n\n`;
+  const expectedLate = `data: ${JSON.stringify({ choices: [{ index: 0, delta: {} }] })}\n\n`;
+  const input = content + finish + usage + late + "data: [DONE]\n\n";
+  const expected = content + finish + usage + expectedLate + "data: [DONE]\n\n";
+  for (const width of [1, 13, input.length]) assert.equal(run(input, width), expected);
+});
+
+test("tracks non-null finish reasons per choice and accepts interleaved indexes", () => {
+  const before = frame([choice({ content: "a0" }, null, 0), choice({ content: "b0" }, null, 1)]);
+  const bFinish = frame([choice({ content: "b-final" }, "stop", 1)]);
+  const interleaved = frame([
+    choice({ content: "a1" }, null, 0),
+    choice({ content: "b-late" }, null, 1),
+  ]);
+  const aFinish = frame([choice({ content: "a-final" }, "tool_calls", 0)]);
+  const late = frame([
+    choice({ content: "a-late" }, null, 0),
+    choice({ content: "b-late2" }, null, 1),
+  ]);
+  const expected =
+    before +
+    bFinish +
+    frame([choice({ content: "a1" }, null, 0), choice({}, null, 1)]) +
+    aFinish +
+    frame([choice({}, null, 0), choice({}, null, 1)]);
+  assert.equal(run(before + bFinish + interleaved + aFinish + late), expected);
+});
+
+test("handles different valid finish reasons and preserves finish-event content", () => {
+  for (const reason of ["stop", "length", "tool_calls", "content_filter", "function_call"]) {
+    const finish = frame([choice({ content: `finish-${reason}` }, reason)]);
+    const late = frame([
+      choice({
+        content: "late",
+        reasoning_content: "kept",
+        tool_calls: [{ index: 0, id: "call-1" }],
+      }),
+    ]);
+    const expected =
+      finish +
+      frame([choice({ reasoning_content: "kept", tool_calls: [{ index: 0, id: "call-1" }] })]);
+    assert.equal(run(finish + late), expected, reason);
+  }
+});
+
+test("treats non-null finish reasons as terminal and missing ones as open", () => {
+  for (const reason of ["", 0]) {
+    const input = frame([choice({}, reason)]) + frame([choice({ content: "late" })]);
+    assert.equal(run(input), frame([choice({}, reason)]) + frame([choice({})]));
+  }
+  const open = 'data: {"choices":[{"index":0,"delta":{}}]}\n\n';
+  const content = frame([choice({ content: "kept" })]);
+  assert.equal(run(open + content), open + content);
+});
+
+test("discards repeated late content while preserving metadata, usage and keepalives", () => {
+  const finish = frame([choice({ content: "final" }, "length")]);
+  const lateOne = frame([choice({ content: "extra", metadata: { kept: true } })], {
+    id: "evt-1",
+    usage: { total_tokens: 9, usage_evidence: { input: { source: "" } } },
+  });
+  const lateTwo = frame([
+    choice({ content: "more", reasoning_content: "why", tool_calls: [{ id: "call" }] }),
+  ]);
+  const keepalive = ": keepalive\n\n";
+  const expected =
+    finish +
+    frame([choice({ metadata: { kept: true } })], {
+      id: "evt-1",
+      usage: { total_tokens: 9, usage_evidence: { input: { source: "" } } },
+    }) +
+    keepalive +
+    frame([choice({ reasoning_content: "why", tool_calls: [{ id: "call" }] })]) +
+    "data: [DONE]\n\n";
+  assert.equal(
+    run(finish + lateOne + keepalive + lateTwo + "data: [DONE]\n\n"),
+    expected,
+  );
+});

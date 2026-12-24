@@ -12,10 +12,10 @@ export const createCompletionBoundary = () => {
     const choices = record.choices.map((choice) => {
       if (!choice || typeof choice !== "object" || typeof choice.index !== "number") return choice;
       const closed = finished.has(choice.index);
-      if (typeof choice.finish_reason === "string" && choice.finish_reason.length > 0) finished.add(choice.index);
+      if (choice.finish_reason !== null && choice.finish_reason !== undefined) finished.add(choice.index);
       if (!closed || !choice.delta || typeof choice.delta !== "object" || Array.isArray(choice.delta)) return choice;
       const delta = { ...(choice.delta as Record<string, unknown>) };
-      // No string matching: genuine content (including go-plus) before finish survives.
+      // Only assistant text is removed; all other delta fields survive.
       for (const key of ["content", "refusal"]) {
         if (typeof delta[key] !== "string" || delta[key].length === 0) continue;
         delete delta[key];
